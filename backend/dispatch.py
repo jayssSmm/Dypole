@@ -1,35 +1,34 @@
 """
 dispatch.py
 
-Dispatch decision layer for the microgrid: given current generation and
-load, decides how much comes from renewables, battery, and diesel, and
-how the battery's state of charge changes as a result.
+Dispatch decision layer for the microgrid: given generation and load for
+one interval, decides how much comes from renewables, battery and diesel,
+and how the battery's state of charge changes.
 """
 
 
-def dispatch_energy(consumption, solar, wind, battery_charge, battery_capacity, is_calamity=False):
+def dispatch_energy(consumption, solar, wind, battery_charge, battery_capacity,
+                    is_calamity=False, interval_hours=1.0):
     """
-    Dispatch decision for a microgrid with solar, wind, diesel, and battery.
-
-    Normal mode priority: solar+wind -> battery -> diesel (diesel assumed always sufficient)
-    Calamity mode priority: solar+wind -> battery charging is the goal; diesel covers
-                             consumption; any renewable left after battery is full
-                             still offsets consumption before diesel does.
+    Normal mode priority:  solar+wind -> battery -> diesel (diesel assumed sufficient).
+    Calamity mode:         solar+wind charge the battery first; whatever is left
+                           offsets consumption; diesel covers the rest.
 
     Parameters:
-        consumption (float): required load (kW)
-        solar (float): solar production (kW)
-        wind (float): wind production (kW)
-        battery_charge (float): current battery charge level (kWh)
-        battery_capacity (float): max battery capacity (kWh)
-        is_calamity (bool): True if in storm-prep mode
+        consumption (kW), solar (kW), wind (kW): average power over the interval
+        battery_charge (kWh), battery_capacity (kWh)
+        is_calamity (bool): storm-prep mode
+        interval_hours (float): length of the interval. Power flows are kW,
+            the battery is kWh, so energy moved = kW * interval_hours.
 
-    Returns:
-        dict with renewable_used, battery_used, battery_charged,
-        diesel_used, curtailed, new_battery_charge
+    Returns a dict of kW flows (renewable_used, battery_used, battery_charged,
+    diesel_used, curtailed) plus new_battery_charge (kWh).
     """
     renewable_total = solar + wind
-    room = battery_capacity - battery_charge
+    # Largest average charge / discharge power the battery can absorb / give
+    # over this interval without overflowing or going below empty.
+    room_kw = max(0.0, battery_capacity - battery_charge) / interval_hours
+    available_kw = max(0.0, battery_charge) / interval_hours
 
     result = {
         "renewable_used": 0.0,
@@ -42,36 +41,33 @@ def dispatch_energy(consumption, solar, wind, battery_charge, battery_capacity, 
 
     if not is_calamity:
         if renewable_total >= consumption:
-            # Renewables fully cover load; excess charges battery (capped), rest curtailed
             excess = renewable_total - consumption
-            charged = min(excess, room)
+            charged = min(excess, room_kw)
             result.update(
                 renewable_used=consumption,
                 battery_charged=charged,
                 curtailed=excess - charged,
-                new_battery_charge=battery_charge + charged,
+                new_battery_charge=battery_charge + charged * interval_hours,
             )
         else:
-            # Renewables fall short; battery covers the gap; diesel covers the rest
             deficit = consumption - renewable_total
-            drawn = min(deficit, battery_charge)
+            drawn = min(deficit, available_kw)
             result.update(
                 renewable_used=renewable_total,
                 battery_used=drawn,
                 diesel_used=deficit - drawn,
-                new_battery_charge=battery_charge - drawn,
+                new_battery_charge=battery_charge - drawn * interval_hours,
             )
     else:
-        # Calamity: renewables prioritize charging the battery first
-        charged = min(renewable_total, room)
-        leftover_renewable = renewable_total - charged
-        renewable_to_consumption = min(leftover_renewable, consumption)
+        charged = min(renewable_total, room_kw)
+        leftover = renewable_total - charged
+        to_consumption = min(leftover, consumption)
         result.update(
             battery_charged=charged,
-            new_battery_charge=battery_charge + charged,
-            renewable_used=renewable_to_consumption,
-            diesel_used=consumption - renewable_to_consumption,
-            curtailed=leftover_renewable - renewable_to_consumption,
+            new_battery_charge=battery_charge + charged * interval_hours,
+            renewable_used=to_consumption,
+            diesel_used=consumption - to_consumption,
+            curtailed=leftover - to_consumption,
         )
 
     return result

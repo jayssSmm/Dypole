@@ -1,9 +1,10 @@
 """
 safety.py
 
-Out-of-distribution warnings and hard physics constraints applied to
-every model prediction, live or forecast. Unchanged in spirit from the
-original CLI script this project grew out of.
+Out-of-distribution warnings and hard physics constraints applied to every
+model prediction, live or forecast. The models are plain regressors: they
+will happily return a number for inputs they never saw, so physics gets the
+last word.
 """
 
 WEATHER_VALID_RANGES = {
@@ -27,36 +28,37 @@ SOLAR_IRRADIANCE_COLS = [
     "Global horizontal irradiance (W/m2)",
 ]
 
+# Turbine operating window in m/s (same unit and height as the wind_speed
+# the model is fed). Typical utility-scale values -- tune to the real
+# turbine's datasheet. The regressor outputs ~8 kW even at 0 m/s, so the
+# cut-in floor is what keeps calm weather at 0.
+WIND_CUT_IN_SPEED = 3.0
 WIND_CUT_OUT_SPEED = 25.0
 
 
 def check_in_distribution(raw, ranges=WEATHER_VALID_RANGES):
-    """Human-readable warnings for any raw weather value outside the
-    ranges used to clean the training data."""
+    """Human-readable warnings for any raw weather value outside the ranges
+    used to clean the training data."""
     warnings = []
     for col, (lo, hi) in ranges.items():
-        if col not in raw:
-            continue
-        v = raw[col]
+        v = raw.get(col)
         if v is None:
             continue
-        if (lo is not None and v < lo) or (hi is not None and v > hi):
+        if v < lo or v > hi:
             warnings.append(f"{col}={v} is outside training range [{lo}, {hi}]")
     return warnings
 
 
 def apply_solar_physics_floor(pred, raw):
-    """Hard physics constraint: no sunlight in -> no power out."""
-    irradiance_vals = [raw.get(c) for c in SOLAR_IRRADIANCE_COLS]
-    if all(v is not None and v <= 0 for v in irradiance_vals):
+    """No sunlight in -> no power out; never negative."""
+    if all((raw.get(c) or 0.0) <= 0 for c in SOLAR_IRRADIANCE_COLS):
         return 0.0
-    return pred
+    return max(pred, 0.0)
 
 
-def apply_wind_cutout_ceiling(pred, raw, cutout=WIND_CUT_OUT_SPEED):
-    """Hard physics constraint: turbines feather/shut down at high wind
-    speed for safety."""
+def apply_wind_operating_range(pred, raw):
+    """Zero output below cut-in and at/above cut-out; never negative."""
     ws = raw.get("wind_speed")
-    if ws is not None and ws >= cutout:
+    if ws is not None and (ws < WIND_CUT_IN_SPEED or ws >= WIND_CUT_OUT_SPEED):
         return 0.0
-    return pred
+    return max(pred, 0.0)

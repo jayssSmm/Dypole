@@ -1,57 +1,62 @@
 """
 routes.py
 
-The microgrid dashboard endpoints. state.py and scheduler.py already
-maintain all of this data (AppState.last_status, .last_schedule,
-.history, .set_calamity(...)) but nothing previously exposed it over
-HTTP -- this module is that missing piece, shaped to match the
-mock_data.json structure (mockNormalStatus / mockNormalSchedule / etc.)
-the frontend was clearly built against.
+HTTP surface. The frontend (src/services/api.ts) calls exactly two of
+these, with no parameters, every 30 s:
+
+    GET /status    -> {severity, battery{capacity_kwh, usable_kwh,
+                       current_kwh, discharge_kw}, diesel_health,
+                       restock_days_remaining, ...extras}
+    GET /schedule  -> 12 x {hour, diesel_kw, solar_kw, wind_kw, battery_kw,
+                       demand_kw, battery_soc_after, reason}
+
+Both only read cached state, so they are cheap and side-effect free. When
+there is no data yet (weather unreachable since boot) they answer 503 and
+the frontend falls back to its own live-weather mode.
 """
+
+import logging
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
-import state as st
-from UseModel import build_schedule
-from backend.UseModel import predict_power, _load_grid_state, _determine_severity, GRID_CONFIG, DEFAULT_SITE_LAT, DEFAULT_SITE_LON
+from . import scheduler
+from . import state as st
+from .extension import CalamityRequest, PredictRequest
+from .safety import check_in_distribution
+from .weather_api import weather
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-from backend.extension import PredictRequest, CalamityRequest
 
 
 @router.get("/status")
 def get_status():
-    """Current battery/diesel/telemetry snapshot -- shape matches
-    mockNormalStatus/mockBlizzardStatus plus a telemetry block."""
     snap = st.state.snapshot()
+    if snap["status"] is None:
+        raise HTTPException(status_code=503, detail=snap["last_error"] or "Status not computed yet")
     return {
-        **(snap["status"] or {}),
-        # Live toggle always wins over the (possibly stale, pre-toggle)
-        # severity baked into the last computed status -- set_calamity()
-        # takes effect immediately, but last_status only refreshes once
-        # per tick (every POLL_INTERVAL_SECONDS).
+        **snap["status"],
+        # The live calamity toggle takes effect immediately; the severity
+        # inside last_status only refreshes once per tick.
         "severity": snap["severity"],
         "telemetry": snap["telemetry"],
-        "using_real_models": snap["using_real_models"],
         "last_updated": snap["last_updated"],
         "last_error": snap["last_error"],
+        "warnings": snap["warnings"],
+        "units": st.STATUS_UNITS,
     }
 
 
 @router.get("/schedule")
 def get_schedule(
-    lat: float = Query(DEFAULT_SITE_LAT, description="Latitude (defaults to configured site)"),
-    lon: float = Query(DEFAULT_SITE_LON, description="Longitude (defaults to configured site)"),
-    is_calamity: bool = Query(False, description="Storm-prep mode: prioritize charging the battery over consumption"),
+    is_calamity: Optional[bool] = Query(None, description="Override storm-prep mode; defaults to the live calamity toggle"),
 ):
-    """12-hour (H+0..H+11) dispatch schedule -- see build_schedule()."""
     try:
-        return build_schedule(lat, lon, is_calamity=is_calamity, hours=12)
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return scheduler.build_schedule(is_calamity)
+    except st.NotReady as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
 
 
 @router.get("/history")
@@ -61,77 +66,44 @@ def get_history():
 
 @router.post("/calamity")
 def set_calamity(req: CalamityRequest):
-    """Toggle the storm-prep / calamity dispatch mode. Takes effect on the
-    next tick() (every POLL_INTERVAL_SECONDS) and immediately for any
-    /api/schedule call made afterwards."""
-    severity = st.state.set_calamity(req.active)
-    return {"severity": severity}
+    """Toggle storm-prep mode. Affects /status severity and /schedule at once."""
+    logger.info("POST /calamity active=%s", req.active)
+    return {"severity": st.state.set_calamity(req.active)}
+
+
+def _predict_now(lat, lon):
+    try:
+        raw = weather.fetch_current(lat, lon)
+    except weather.WeatherUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    solar_kw, wind_kw = scheduler.predict_power(raw, st.state.solar_history())
+    result = {
+        **raw,
+        "solar_power_kw": solar_kw,
+        "wind_power_kw": wind_kw,
+        "units": {**weather.WEATHER_UNITS, "solar_power_kw": "kW", "wind_power_kw": "kW"},
+    }
+    warnings = check_in_distribution(raw)
+    if warnings:
+        result["_warnings"] = warnings
+    return result
+
+
+@router.get("/predict")
+def predict_get(lat: float = Query(...), lon: float = Query(...)):
+    """Raw model output for any lat/lon (debug endpoint; does not touch state)."""
+    return _predict_now(lat, lon)
+
+
+@router.post("/predict")
+def predict_post(req: PredictRequest):
+    return _predict_now(req.lat, req.lon)
+
 
 @router.get("/health")
 def health():
     return {"status": "ok"}
 
-
-@router.get("/predict")
-def predict_get(
-    lat: float = Query(..., description="Latitude"),
-    lon: float = Query(..., description="Longitude"),
-    uncertainty: bool = Query(False, description="Also return MC-dropout uncertainty"),
-):
-    try:
-        return predict_power(lat, lon, estimate_uncertainty=uncertainty)
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/predict")
-def predict_post(req: PredictRequest):
-    try:
-        return predict_power(req.lat, req.lon, estimate_uncertainty=req.uncertainty)
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/status")
-def get_status():
-    """Current microgrid status: battery, diesel health/restock, and an
-    overall severity derived from simple thresholds (see
-    SEVERITY_THRESHOLDS). See the MICROGRID STATE section above for what's
-    real vs. placeholder here."""
-    state = _load_grid_state()
-    severity = _determine_severity(
-        state["battery_kwh"], state["diesel_health"], state["restock_days_remaining"]
-    )
-    return {
-        "severity": severity,
-        "battery": {
-            "capacity_kwh": GRID_CONFIG["battery_capacity_kwh"],
-            "usable_kwh": GRID_CONFIG["battery_usable_kwh"],
-            "current_kwh": round(state["battery_kwh"], 2),
-            "discharge_kw": round(state.get("last_discharge_kw", 0.0), 2),
-        },
-        "diesel_health": round(state["diesel_health"], 1),
-        "restock_days_remaining": round(state["restock_days_remaining"], 1),
-    }
-
-
-@router.get("/schedule")
-def get_schedule(
-    lat: float = Query(DEFAULT_SITE_LAT, description="Latitude (defaults to configured site)"),
-    lon: float = Query(DEFAULT_SITE_LON, description="Longitude (defaults to configured site)"),
-    is_calamity: bool = Query(False, description="Storm-prep mode: prioritize charging the battery over consumption"),
-):
-    """12-hour (H+0..H+11) dispatch schedule -- see build_schedule()."""
-    try:
-        return build_schedule(lat, lon, is_calamity=is_calamity, hours=12)
-    except RuntimeError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 @router.api_route("/ping", methods=["GET", "HEAD"])
 def ping():
