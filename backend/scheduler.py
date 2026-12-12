@@ -72,7 +72,7 @@ def _tick_sync():
     tick(), which runs it in a worker thread."""
     try:
         raw = weather.fetch_current(st.LAT, st.LON)
-        forecast = weather.fetch_hourly(st.LAT, st.LON, st.SCHEDULE_HOURS)
+        hourly = weather.fetch_hourly(st.LAT, st.LON, st.SCHEDULE_HOURS)
     except weather.WeatherUnavailable as exc:
         logger.warning("Weather unavailable, keeping last good state: %s", exc)
         st.state.record_error(str(exc))
@@ -99,6 +99,10 @@ def _tick_sync():
             "warnings": check_in_distribution(raw),
         }
         elevation = weather.solar_elevation_deg(st.LAT, st.LON, datetime.now(timezone.utc))
+        # H+0 is "now": the live reading replaces the top-of-hour forecast
+        # point, so the dashboard's current-hour tile, /status and /predict
+        # all see the same weather. H+1.. come from the hourly forecast.
+        forecast = [raw] + hourly[1:]
         st.state.apply_tick(cycle, raw, forecast, elevation, interval_hours)
     except Exception as exc:
         logger.exception("Live cycle failed")
@@ -151,7 +155,9 @@ def build_schedule(is_calamity=None):
             "diesel_kw": round(d["diesel_used"], 3),
             "solar_kw": round(solar_kw, 3),
             "wind_kw": round(wind_kw, 3),
-            "battery_kw": round(d["battery_charged"] - d["battery_used"], 3),  # + charging, - discharging
+            # Frontend contract: kW the battery DELIVERS to the load (>= 0).
+            # Charging is not shown here; it appears as a rising battery_soc_after.
+            "battery_kw": round(d["battery_used"], 3),
             "demand_kw": round(demand_kw, 3),
             "battery_soc_after": round(battery_kwh, 3),
             "reason": _reason_for(d, calamity),
