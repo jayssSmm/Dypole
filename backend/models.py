@@ -23,7 +23,17 @@ the state_dict so a retrained checkpoint with a different width/depth still
 loads. Loading fails loudly on any mismatch -- there is no silent fallback
 model.
 
-Output unit: both targets are consumed as kW (see SOLAR_TARGET note).
+Units. Inputs are in the units of the checkpoints' own feature names
+(W/m2, degC, hPa, %, and wind speed in m/s). Outputs are converted to kW
+here, once, so everything downstream (safety, dispatch, API) is kW:
+
+    solar: the checkpoint labels its target "Power (MW)" but the values are
+           kW-scale for this site (59.6 "MW" from a 220 kW station is not
+           physical), so the factor is 1.0.
+    wind:  the checkpoint's target "pow_out" carries no unit; treated as kW.
+
+If the training owner confirms a different unit, change the factor below
+-- it is the only place a unit conversion happens.
 """
 
 import os
@@ -36,10 +46,9 @@ MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mod
 SOLAR_CKPT_PATH = os.path.join(MODELS_DIR, "solar_power_model.pt")
 WIND_CKPT_PATH = os.path.join(MODELS_DIR, "wind_power_model.pt")
 
-# The solar checkpoint labels its target "Power (MW)" but the values it
-# produces are kW-scale for this site; nothing here converts units.
-SOLAR_TARGET = "Power (MW)"
-WIND_TARGET = "pow_out"
+# Model output -> kW. See the module docstring before changing these.
+SOLAR_OUTPUT_TO_KW = 1.0
+WIND_OUTPUT_TO_KW = 1.0
 
 GAS_CONSTANT_DRY_AIR = 287.05  # J/(kg*K)
 
@@ -119,14 +128,16 @@ class SolarModel:
         return max(self.lags)
 
     def predict(self, raw, history):
-        """history: this model's own past outputs, oldest first. Missing
+        """Returns kW. history: this model's own past outputs, oldest first. Missing
         history bootstraps to 0.0."""
         lag_values = {
             f"power_lag_{lag}": (history[-lag] if len(history) >= lag else 0.0)
             for lag in self.lags
         }
         features = [lag_values[c] if c in lag_values else raw[c] for c in self.feature_cols]
-        return _forward(self.net, features, self.x_mean, self.x_std, self.y_mean, self.y_std)
+        return SOLAR_OUTPUT_TO_KW * _forward(
+            self.net, features, self.x_mean, self.x_std, self.y_mean, self.y_std
+        )
 
 
 class WindModel:
@@ -166,9 +177,12 @@ class WindModel:
         }
 
     def predict(self, raw):
+        """Returns kW."""
         feats = self.engineer(raw)
         features = [feats[c] for c in self.feature_cols]
-        return _forward(self.net, features, self.x_mean, self.x_std, self.y_mean, self.y_std)
+        return WIND_OUTPUT_TO_KW * _forward(
+            self.net, features, self.x_mean, self.x_std, self.y_mean, self.y_std
+        )
 
 
 def load_models():

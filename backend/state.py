@@ -60,6 +60,22 @@ def estimate_demand_kw(hour_utc: float) -> float:
     )
 
 
+# Unit of every numeric field in /status (flat, keyed by field path).
+STATUS_UNITS = {
+    "battery.capacity_kwh": "kWh",
+    "battery.usable_kwh": "kWh",
+    "battery.current_kwh": "kWh",
+    "battery.discharge_kw": "kW",
+    "diesel_health": "% (0-100)",
+    "restock_days_remaining": "days",
+    "telemetry.ambientTemp": "°C",
+    "telemetry.windSpeed": "m/s",
+    "telemetry.solarElevation": "degrees above horizon",
+    "telemetry.fuelReservePct": "% of tank",
+    "telemetry.fuelReserveLiters": "L",
+}
+
+
 class NotReady(RuntimeError):
     """No weather-driven state has been computed yet."""
 

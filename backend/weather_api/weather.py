@@ -46,6 +46,23 @@ _COMPASS_POINTS = [
 ]
 
 
+# Unit of every key in a reading (served by /predict next to the values).
+WEATHER_UNITS = {
+    "time": "ISO 8601, UTC",
+    "wind_speed": "m/s (10 m above ground)",
+    "temp": "°C",
+    "prs": "hPa",
+    "hum%": "%",
+    "Total solar irradiance (W/m2)": "W/m2",
+    "Direct normal irradiance (W/m2)": "W/m2",
+    "Global horizontal irradiance (W/m2)": "W/m2",
+    "Air temperature (°C)": "°C",
+    "Atmosphere (hpa)": "hPa",
+    "Relative humidity (%)": "%",
+    "wind_direction_compass": "16-point compass",
+}
+
+
 class WeatherUnavailable(RuntimeError):
     """Open-Meteo could not be reached or returned unusable data."""
 

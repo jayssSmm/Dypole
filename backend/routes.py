@@ -23,7 +23,6 @@ from fastapi import APIRouter, HTTPException, Query
 from . import scheduler
 from . import state as st
 from .extension import CalamityRequest, PredictRequest
-from .models import SOLAR_TARGET, WIND_TARGET
 from .safety import check_in_distribution
 from .weather_api import weather
 
@@ -46,6 +45,7 @@ def get_status():
         "last_updated": snap["last_updated"],
         "last_error": snap["last_error"],
         "warnings": snap["warnings"],
+        "units": st.STATUS_UNITS,
     }
 
 
@@ -77,7 +77,12 @@ def _predict_now(lat, lon):
     except weather.WeatherUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     solar_kw, wind_kw = scheduler.predict_power(raw, st.state.solar_history())
-    result = {**raw, SOLAR_TARGET: solar_kw, WIND_TARGET: wind_kw}
+    result = {
+        **raw,
+        "solar_power_kw": solar_kw,
+        "wind_power_kw": wind_kw,
+        "units": {**weather.WEATHER_UNITS, "solar_power_kw": "kW", "wind_power_kw": "kW"},
+    }
     warnings = check_in_distribution(raw)
     if warnings:
         result["_warnings"] = warnings
