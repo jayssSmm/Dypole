@@ -9,6 +9,7 @@ these, with no parameters, every 30 s:
                        restock_days_remaining, ...extras}
     GET /schedule  -> 12 x {hour, diesel_kw, solar_kw, wind_kw, battery_kw,
                        demand_kw, battery_soc_after, reason}
+                       (battery_kw = power the battery delivers, >= 0; H+0 = now)
 
 Both only read cached state, so they are cheap and side-effect free. When
 there is no data yet (weather unreachable since boot) they answer 503 and
