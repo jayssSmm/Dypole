@@ -1,13 +1,44 @@
+"""
+weather.py
+
+Open-Meteo extraction layer. Everything downstream (models, safety checks,
+dispatch) consumes the flat reading dicts built here, so all unit handling
+lives in this one file:
+
+    wind speed  -> m/s   (Open-Meteo defaults to km/h; we request "ms")
+    temperature -> degC
+    pressure    -> hPa
+    humidity    -> %
+    irradiance  -> W/m2
+    time        -> UTC
+
+There is no synthetic fallback: if Open-Meteo is unreachable or returns
+incomplete data, WeatherUnavailable is raised and the caller decides what
+to do (the scheduler keeps the last good state, the API answers 503 and the
+frontend falls back to its own live-weather mode). Serving made-up weather
+as if it were live is worse than serving nothing.
+"""
+
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import requests
 
-TARGET_COL = "Power (MW)"
-POW_TARGET_COL = "pow_out"
-
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 REQUEST_TIMEOUT_SECONDS = 8
+
+_VARIABLES = ",".join([
+    "temperature_2m",
+    "relative_humidity_2m",
+    "surface_pressure",
+    "wind_speed_10m",
+    "wind_direction_10m",
+    "shortwave_radiation",
+    "direct_radiation",
+    "diffuse_radiation",
+])
+
+_REQUIRED = ("temperature_2m", "relative_humidity_2m", "surface_pressure", "wind_speed_10m")
 
 _COMPASS_POINTS = [
     "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
@@ -15,25 +46,26 @@ _COMPASS_POINTS = [
 ]
 
 
+class WeatherUnavailable(RuntimeError):
+    """Open-Meteo could not be reached or returned unusable data."""
+
+
 def _compass(deg):
     if deg is None:
         return None
-    idx = round(deg / 22.5) % 16
-    return _COMPASS_POINTS[idx]
+    return _COMPASS_POINTS[round(deg / 22.5) % 16]
 
 
 def solar_elevation_deg(lat, lon, when=None):
-    """Sun elevation angle in degrees above the horizon (negative = below,
-    i.e. night) using the standard solar-position formula. `when` defaults
-    to now (UTC)."""
+    """Sun elevation angle in degrees above the horizon (negative = night).
+    `when` defaults to now (UTC). No equation-of-time term; good enough for
+    a display value."""
     when = when or datetime.now(timezone.utc)
 
     day_of_year = when.timetuple().tm_yday
     decl = math.radians(23.45) * math.sin(math.radians(360 / 365 * (day_of_year - 81)))
 
     hour_decimal = when.hour + when.minute / 60 + when.second / 3600
-    # Solar time correction via longitude only (no equation-of-time term;
-    # good enough for the OOD/physics-floor use this value is put to).
     solar_time = hour_decimal + lon / 15.0
     hour_angle = math.radians(15 * (solar_time - 12))
 
@@ -45,161 +77,69 @@ def solar_elevation_deg(lat, lon, when=None):
     return math.degrees(elevation)
 
 
-def _synthetic_reading(lat, lon, when):
-    """Deterministic, physically-plausible stand-in reading for when the
-    live API can't be reached. Not real weather -- purely keeps the
-    prediction/dispatch/telemetry pipeline runnable offline."""
-    elevation = solar_elevation_deg(lat, lon, when)
-    is_day = elevation > 0
+def _request(params):
+    try:
+        resp = requests.get(
+            OPEN_METEO_URL,
+            params={**params, "wind_speed_unit": "ms", "timezone": "UTC"},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise WeatherUnavailable(f"Open-Meteo request failed: {exc}") from exc
 
-    ghi = max(0.0, 900.0 * math.sin(math.radians(max(elevation, 0)))) if is_day else 0.0
-    dni = ghi * 0.85
-    tsi = ghi * 1.05
 
-    day_of_year = when.timetuple().tm_yday
-    seasonal = 10 * math.sin(math.radians(360 / 365 * (day_of_year - 172)))  # peak ~ midsummer
-    ambient_temp = -20.0 + seasonal + 8 * math.sin(math.radians(15 * when.hour))
+def _reading(point):
+    """One Open-Meteo data point (scalars) -> the flat dict the models use.
+    Key names match the training-time feature names of each model."""
+    missing = [k for k in _REQUIRED if point.get(k) is None]
+    if missing:
+        raise WeatherUnavailable(f"Open-Meteo response is missing {missing}")
 
-    wind_speed = 8.0 + 4.0 * math.sin(math.radians(15 * when.hour + lon))
-    wind_dir_deg = (200 + 20 * math.sin(math.radians(15 * when.hour))) % 360
-
-    hum = 55.0
+    ghi = point.get("shortwave_radiation") or 0.0
+    dni = point.get("direct_radiation") or 0.0
+    diffuse = point.get("diffuse_radiation") or 0.0
+    temp = point["temperature_2m"]
+    prs = point["surface_pressure"]
+    hum = point["relative_humidity_2m"]
 
     return {
-        "wind_speed": round(max(0.0, wind_speed), 2),
-        "temp": round(ambient_temp, 2),
-        "prs": 970.0,
+        "time": point["time"],  # ISO, UTC
+        # wind model inputs
+        "wind_speed": point["wind_speed_10m"],
+        "temp": temp,
+        "prs": prs,
         "hum%": hum,
-        "hum": hum,
-        "Total solar irradiance (W/m2)": round(tsi, 1),
-        "Direct normal irradiance (W/m2)": round(dni, 1),
-        "Global horizontal irradiance (W/m2)": round(ghi, 1),
-        "Air temperature (°C)": round(ambient_temp, 2),
-        "Atmosphere (hpa)": 970.0,
+        # solar model inputs
+        "Total solar irradiance (W/m2)": ghi + diffuse,  # rough proxy
+        "Direct normal irradiance (W/m2)": dni,
+        "Global horizontal irradiance (W/m2)": ghi,
+        "Air temperature (°C)": temp,
+        "Atmosphere (hpa)": prs,
         "Relative humidity (%)": hum,
-        "wind_direction_compass": _compass(wind_dir_deg),
-        "_source": "synthetic-fallback",
+        # display only
+        "wind_direction_compass": _compass(point.get("wind_direction_10m")),
     }
 
 
 def fetch_current(lat, lon):
-    """Current weather reading as a flat dict keyed the way the trained
-    models expect. Raises nothing on API failure -- falls back to
-    _synthetic_reading() instead, so callers only need to handle actual
-    programming errors."""
-    now = datetime.now(timezone.utc)
-    try:
-        resp = requests.get(
-            OPEN_METEO_URL,
-            params={
-                "latitude": lat,
-                "longitude": lon,
-                "current": ",".join([
-                    "temperature_2m",
-                    "relative_humidity_2m",
-                    "surface_pressure",
-                    "wind_speed_10m",
-                    "wind_direction_10m",
-                    "shortwave_radiation",
-                    "direct_radiation",
-                    "diffuse_radiation",
-                ]),
-                "timezone": "UTC",
-            },
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        resp.raise_for_status()
-        cur = resp.json()["current"]
-
-        ghi = cur.get("shortwave_radiation") or 0.0
-        dni = cur.get("direct_radiation") or 0.0
-        diffuse = cur.get("diffuse_radiation") or 0.0
-        tsi = ghi + diffuse  # rough total-irradiance proxy
-
-        temp = cur["temperature_2m"]
-        prs = cur["surface_pressure"]
-        hum = cur["relative_humidity_2m"]
-
-        return {
-            "wind_speed": cur["wind_speed_10m"],
-            "temp": temp,
-            "prs": prs,
-            "hum%": hum,
-            "hum": hum,
-            "Total solar irradiance (W/m2)": tsi,
-            "Direct normal irradiance (W/m2)": dni,
-            "Global horizontal irradiance (W/m2)": ghi,
-            "Air temperature (°C)": temp,
-            "Atmosphere (hpa)": prs,
-            "Relative humidity (%)": hum,
-            "wind_direction_compass": _compass(cur.get("wind_direction_10m")),
-            "_source": "live",
-        }
-    except Exception:
-        return _synthetic_reading(lat, lon, now)
+    """Current conditions as a flat reading dict."""
+    block = _request({"latitude": lat, "longitude": lon, "current": _VARIABLES}).get("current")
+    if not block:
+        raise WeatherUnavailable("Open-Meteo response has no 'current' block")
+    return _reading(block)
 
 
 def fetch_hourly(lat, lon, hours=12):
-    """List of `hours` hourly readings starting at the current hour, same
-    schema as fetch_current(). Falls back to the synthetic generator
-    (one synthetic reading per forecast hour) on any API failure."""
-    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    try:
-        resp = requests.get(
-            OPEN_METEO_URL,
-            params={
-                "latitude": lat,
-                "longitude": lon,
-                "hourly": ",".join([
-                    "temperature_2m",
-                    "relative_humidity_2m",
-                    "surface_pressure",
-                    "wind_speed_10m",
-                    "wind_direction_10m",
-                    "shortwave_radiation",
-                    "direct_radiation",
-                    "diffuse_radiation",
-                ]),
-                "forecast_hours": hours,
-                "timezone": "UTC",
-            },
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        resp.raise_for_status()
-        h = resp.json()["hourly"]
-
-        readings = []
-        for i in range(min(hours, len(h["time"]))):
-            ghi = h["shortwave_radiation"][i] or 0.0
-            dni = h["direct_radiation"][i] or 0.0
-            diffuse = h["diffuse_radiation"][i] or 0.0
-            tsi = ghi + diffuse
-            temp = h["temperature_2m"][i]
-            prs = h["surface_pressure"][i]
-            hum = h["relative_humidity_2m"][i]
-
-            readings.append({
-                "wind_speed": h["wind_speed_10m"][i],
-                "temp": temp,
-                "prs": prs,
-                "hum%": hum,
-                "hum": hum,
-                "Total solar irradiance (W/m2)": tsi,
-                "Direct normal irradiance (W/m2)": dni,
-                "Global horizontal irradiance (W/m2)": ghi,
-                "Air temperature (°C)": temp,
-                "Atmosphere (hpa)": prs,
-                "Relative humidity (%)": hum,
-                "wind_direction_compass": _compass(h["wind_direction_10m"][i]),
-                "_solar_elevation": solar_elevation_deg(lat, lon, now + timedelta(hours=i)),
-                "_source": "live",
-            })
-        if readings:
-            return readings
-        raise ValueError("empty hourly response")
-    except Exception:
-        return [
-            {**_synthetic_reading(lat, lon, now + timedelta(hours=i)),
-             "_solar_elevation": solar_elevation_deg(lat, lon, now + timedelta(hours=i))}
-            for i in range(hours)
-        ]
+    """`hours` hourly readings starting at the current hour, same schema as
+    fetch_current()."""
+    block = _request({
+        "latitude": lat,
+        "longitude": lon,
+        "hourly": _VARIABLES,
+        "forecast_hours": hours,
+    }).get("hourly")
+    if not block or len(block.get("time", [])) < hours:
+        raise WeatherUnavailable(f"Open-Meteo returned fewer than {hours} hourly points")
+    return [_reading({key: values[i] for key, values in block.items()}) for i in range(hours)]
