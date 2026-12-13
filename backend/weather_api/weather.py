@@ -12,6 +12,16 @@ lives in this one file:
     irradiance  -> W/m2
     time        -> UTC
 
+Rate limits: the free Open-Meteo API limits per IP address (600/min,
+5,000/h, 10,000/day, non-commercial). On shared hosts (Render, Heroku, ...)
+many apps share one outbound IP, so HTTP 429 can happen even when this app
+makes very few calls. Three mitigations live here:
+  * ONE request per refresh (current + hourly together) instead of two,
+  * a short in-memory cache so /predict reuses the scheduler's response,
+  * retries with backoff on 429/5xx, honouring Retry-After.
+Set the OPEN_METEO_API_KEY environment variable to use a paid key (commercial
+use requires one); calls then go to the dedicated customer-api host.
+
 There is no synthetic fallback: if Open-Meteo is unreachable or returns
 incomplete data, WeatherUnavailable is raised and the caller decides what
 to do (the scheduler keeps the last good state, the API answers 503 and the
@@ -20,12 +30,24 @@ as if it were live is worse than serving nothing.
 """
 
 import math
+import os
+import threading
+import time
 from datetime import datetime, timezone
 
 import requests
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_KEYED_URL = "https://customer-api.open-meteo.com/v1/forecast"
 REQUEST_TIMEOUT_SECONDS = 8
+
+MAX_ATTEMPTS = 3
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_RETRY_WAIT_SECONDS = 10
+
+CACHE_TTL_SECONDS = 300  # shorter than the 15-min poll, so every tick is fresh
+_cache = {}  # (lat, lon, hours) -> (monotonic time, {"current":..., "hourly":[...]})
+_cache_lock = threading.Lock()
 
 _VARIABLES = ",".join([
     "temperature_2m",
@@ -94,19 +116,6 @@ def solar_elevation_deg(lat, lon, when=None):
     return math.degrees(elevation)
 
 
-def _request(params):
-    try:
-        resp = requests.get(
-            OPEN_METEO_URL,
-            params={**params, "wind_speed_unit": "ms", "timezone": "UTC"},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        resp.raise_for_status()
-        return resp.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise WeatherUnavailable(f"Open-Meteo request failed: {exc}") from exc
-
-
 def _reading(point):
     """One Open-Meteo data point (scalars) -> the flat dict the models use.
     Key names match the training-time feature names of each model."""
@@ -140,23 +149,80 @@ def _reading(point):
     }
 
 
-def fetch_current(lat, lon):
-    """Current conditions as a flat reading dict."""
-    block = _request({"latitude": lat, "longitude": lon, "current": _VARIABLES}).get("current")
-    if not block:
-        raise WeatherUnavailable("Open-Meteo response has no 'current' block")
-    return _reading(block)
+def _retry_wait(attempt, retry_after):
+    try:
+        return min(float(retry_after), MAX_RETRY_WAIT_SECONDS)
+    except (TypeError, ValueError):
+        return min(2.0 ** attempt, MAX_RETRY_WAIT_SECONDS)  # 2 s, 4 s, ...
 
 
-def fetch_hourly(lat, lon, hours=12):
-    """`hours` hourly readings starting at the current hour, same schema as
-    fetch_current()."""
-    block = _request({
+def _request(params):
+    """GET with retries. Error messages never include the URL, so an API key
+    in the query string can't leak into logs or API responses."""
+    api_key = os.environ.get("OPEN_METEO_API_KEY")
+    url = OPEN_METEO_KEYED_URL if api_key else OPEN_METEO_URL
+    params = {**params, "wind_speed_unit": "ms", "timezone": "UTC"}
+    if api_key:
+        params["apikey"] = api_key
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        retry_after = None
+        try:
+            resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+        except requests.RequestException as exc:  # network error / timeout
+            problem = type(exc).__name__
+        else:
+            if resp.status_code not in RETRYABLE_STATUS:
+                try:
+                    resp.raise_for_status()
+                    return resp.json()
+                except (requests.RequestException, ValueError) as exc:
+                    raise WeatherUnavailable(
+                        f"Open-Meteo request failed: HTTP {resp.status_code}"
+                    ) from exc
+            problem = f"HTTP {resp.status_code}"
+            retry_after = resp.headers.get("Retry-After")
+
+        if attempt == MAX_ATTEMPTS:
+            raise WeatherUnavailable(
+                f"Open-Meteo request failed after {attempt} attempts: {problem}"
+                + (" (rate limited: shared host IP, or set OPEN_METEO_API_KEY)" if problem == "HTTP 429" else "")
+            )
+        time.sleep(_retry_wait(attempt, retry_after))
+
+
+def fetch_weather(lat, lon, hours=12):
+    """Current conditions plus `hours` hourly readings (starting at the
+    current hour), in ONE Open-Meteo request, cached for CACHE_TTL_SECONDS.
+
+    Returns {"current": reading, "hourly": [reading, ...]} where every
+    reading is the flat dict built by _reading()."""
+    key = (round(lat, 3), round(lon, 3), hours)
+    now = time.monotonic()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and now - hit[0] < CACHE_TTL_SECONDS:
+            return hit[1]
+
+    data = _request({
         "latitude": lat,
         "longitude": lon,
+        "current": _VARIABLES,
         "hourly": _VARIABLES,
         "forecast_hours": hours,
-    }).get("hourly")
+    })
+    current, block = data.get("current"), data.get("hourly")
+    if not current:
+        raise WeatherUnavailable("Open-Meteo response has no 'current' block")
     if not block or len(block.get("time", [])) < hours:
         raise WeatherUnavailable(f"Open-Meteo returned fewer than {hours} hourly points")
-    return [_reading({key: values[i] for key, values in block.items()}) for i in range(hours)]
+
+    result = {
+        "current": _reading(current),
+        "hourly": [_reading({k: values[i] for k, values in block.items()}) for i in range(hours)],
+    }
+    with _cache_lock:
+        for stale in [k for k, (t, _) in _cache.items() if now - t >= CACHE_TTL_SECONDS]:
+            del _cache[stale]
+        _cache[key] = (now, result)
+    return result

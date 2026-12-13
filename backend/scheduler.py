@@ -10,8 +10,8 @@ The whole data pipeline, in one place:
                --> AppState (state.py)
                --> HTTP routes (routes.py)
 
-tick() runs every POLL_INTERVAL_SECONDS: it makes the only two Open-Meteo
-calls (current + 12 h hourly), runs one live dispatch cycle and commits the
+tick() runs every POLL_INTERVAL_SECONDS: it makes the only Open-Meteo
+call (current + 12 h hourly in one request), runs one live dispatch cycle and commits the
 result, including the cached forecast. The frontend polls /status and
 /schedule every 30 s; those only read AppState, so they never hit
 Open-Meteo and never change anything.
@@ -71,8 +71,8 @@ def _tick_sync():
     """Blocking body of the live cycle (uses `requests`); always invoked via
     tick(), which runs it in a worker thread."""
     try:
-        raw = weather.fetch_current(st.LAT, st.LON)
-        hourly = weather.fetch_hourly(st.LAT, st.LON, st.SCHEDULE_HOURS)
+        snapshot = weather.fetch_weather(st.LAT, st.LON, st.SCHEDULE_HOURS)
+        raw, hourly = snapshot["current"], snapshot["hourly"]
     except weather.WeatherUnavailable as exc:
         logger.warning("Weather unavailable, keeping last good state: %s", exc)
         st.state.record_error(str(exc))

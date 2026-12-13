@@ -74,7 +74,7 @@ def set_calamity(req: CalamityRequest):
 
 def _predict_now(lat, lon):
     try:
-        raw = weather.fetch_current(lat, lon)
+        raw = weather.fetch_weather(lat, lon, st.SCHEDULE_HOURS)["current"]
     except weather.WeatherUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     solar_kw, wind_kw = scheduler.predict_power(raw, st.state.solar_history())
